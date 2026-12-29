@@ -110,13 +110,106 @@ def midia(tecla):
     pyautogui.press(tecla)
     return "Feito."
 
+def chave_claude():
+    arq = Path(__file__).resolve().parent / "anthropic_key.txt"
+    return os.getenv("ANTHROPIC_API_KEY") or (arq.read_text().strip() if arq.exists() else "")
+
+def pedir_json(url, corpo, cab, espera=600):
+    req = urllib.request.Request(url, json.dumps(corpo).encode(), {"Content-Type": "application/json", **cab})
+    with urllib.request.urlopen(req, timeout=espera) as r:
+        return json.load(r)
+
+def ia(sistema, msgs):
+    """Claude (se houver chave) ou Ollama/serviço compatível."""
+    if chave_claude():
+        d = pedir_json("https://api.anthropic.com/v1/messages",
+                       {"model": "claude-opus-5-6", "max_tokens": 16000, "system": sistema, "messages": msgs},
+                       {"x-api-key": chave_claude(), "anthropic-version": "2023-06-01"})
+        return "".join(b.get("text", "") for b in d["content"])
+    d = pedir_json(IA_URL, {"model": IA_MODELO, "messages": [{"role": "system", "content": sistema}, *msgs]},
+                   {"Authorization": f"Bearer {IA_CHAVE}"})
+    return d["choices"][0]["message"]["content"]
+
+def musica(nome):
+    busca = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(nome)
+    try:                                       # pega o primeiro vídeo do resultado
+        req = urllib.request.Request(busca, headers={"User-Agent": "Mozilla/5.0"})
+        html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore")
+        busca = "https://www.youtube.com/watch?v=" + re.search(r'"videoId":"([\w-]{11})"', html)[1]
+    except Exception:
+        pass
+    webbrowser.open(busca)
+    return f"Tocando {nome}."
+
+def jogos_steam():
+    raiz = Path({"Windows": r"C:\Program Files (x86)\Steam", "Darwin": str(CASA / "Library/Application Support/Steam")}
+                .get(SO, str(CASA / ".steam/steam")))
+    if SO == "Windows":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
+                raiz = Path(winreg.QueryValueEx(k, "SteamPath")[0])
+        except OSError:
+            pass
+    pastas = {raiz}
+    vdf = raiz / "steamapps" / "libraryfolders.vdf"
+    if vdf.exists():
+        pastas |= {Path(p.replace("\\\\", "\\")) for p in re.findall(r'"path"\s+"(.+?)"', vdf.read_text("utf-8", "ignore"))}
+    jogos = {}
+    for pasta in pastas:
+        for m in (pasta / "steamapps").glob("appmanifest_*.acf"):
+            t = m.read_text("utf-8", "ignore")
+            nome = re.search(r'"name"\s+"(.+?)"', t)
+            if nome:
+                jogos[limpar(nome[1])] = m.stem.split("_")[1]
+    return jogos
+
+def lancar(url):
+    if SO == "Windows":
+        os.startfile(url)
+    else:
+        subprocess.run(["open" if SO == "Darwin" else "xdg-open", url], check=True)
+
+def jogar(nome):
+    n = limpar(nome)
+    if "roblox" in n:
+        lancar("roblox://")
+    elif re.search(r"beam ?ng", n):
+        lancar("steam://rungameid/284160")
+    else:
+        jogos = jogos_steam()
+        achado = next((j for j in jogos if n == j), None) or next((j for j in jogos if n in j), None)
+        if not achado:
+            raise FileNotFoundError(f"não achei {nome} na sua Steam")
+        lancar("steam://rungameid/" + jogos[achado])
+    return f"Abrindo {nome}."
+
+def fazer_jogo(tema):
+    ui.put(("log", "Criando o jogo, pode demorar..."))
+    txt = ia("Crie um jogo completo e divertido em um único arquivo HTML, sem arquivos externos. "
+             "Responda só com o HTML.", [{"role": "user", "content": tema}])
+    ini, fim = txt.lower().find("<!doctype"), txt.lower().rfind("</html>")
+    if ini < 0 or fim < 0:
+        raise ValueError("a IA não devolveu um jogo completo")
+    pasta = CASA / "Documents" / "NexusJogos"
+    pasta.mkdir(parents=True, exist_ok=True)
+    arq = pasta / f"jogo_{int(time.time())}.html"
+    arq.write_text(txt[ini:fim + 7], encoding="utf-8")
+    webbrowser.open(arq.as_uri())
+    return "Jogo pronto."
+
 ACOES = {"abrir": abrir, "fechar": fechar, "pasta": criar_pasta, "excluir": excluir,
          "organizar": organizar, "pesquisar": pesquisar, "digitar": digitar, "midia": midia,
+         "musica": musica, "jogar": jogar, "jogo": fazer_jogo,
          "zoom_mais": lambda _: (teclas("mod", "+"), "Zoom aumentado.")[1],
          "zoom_menos": lambda _: (teclas("mod", "-"), "Zoom reduzido.")[1]}
 SENSIVEIS = {"excluir", "fechar", "organizar", "digitar"}
 
 REGRAS = [
+    (r"(?:toque|toca|tocar|bota|coloque para tocar) (?:a )?(?:musica )?(.+)", "musica"),
+    (r"(?:faca|fazer|faz|crie|criar) (?:um )?jogo (.+)", "jogo"),
+    (r"(?:jogar|jogue|joga|execute|executar) (?:o |a )?(.+)", "jogar"),
+    (r"(?:abra|abrir|abre|faz) (?:o |a )?(?:aplicativo |jogo )?(beam ?ng(?:[ .]?drive)?|roblox)", "jogar"),
     (r"(?:organize|organizar) .*(?:arquivos|downloads)", "organizar"),
     (r"(?:crie|criar) (?:uma )?pasta (?:chamada )?(.+)", "pasta"),
     (r"(?:exclua|excluir|apague|apagar) (?:o arquivo |a pasta )?(.+)", "excluir"),
@@ -148,11 +241,7 @@ def pensar(cmd):
     sistema = ('Você é o NEXUS. Responda SOMENTE em JSON: {"fala":"resposta curta no idioma do usuário",'
                '"passos":[{"acao":"...","alvo":"..."}]}. Ações: ' + ", ".join(ACOES) +
                ". Use passos vazios para conversa. Não invente ações.")
-    msgs = [{"role": "system", "content": sistema}, *memoria[-10:], {"role": "user", "content": cmd}]
-    req = urllib.request.Request(IA_URL, json.dumps({"model": IA_MODELO, "messages": msgs}).encode(),
-                                 {"Content-Type": "application/json", "Authorization": f"Bearer {IA_CHAVE}"})
-    with urllib.request.urlopen(req, timeout=90) as r:
-        txt = json.load(r)["choices"][0]["message"]["content"]
+    txt = ia(sistema, [*memoria[-10:], {"role": "user", "content": cmd}])
     memoria.extend([{"role": "user", "content": cmd}, {"role": "assistant", "content": txt}])
     d = json.loads(txt[txt.index("{"):txt.rindex("}") + 1])
     return d.get("fala", ""), [(p["acao"], p.get("alvo", "")) for p in d.get("passos", []) if p["acao"] in ACOES]
@@ -188,6 +277,21 @@ def voz_fish(texto):
     else:
         subprocess.run(["afplay" if SO == "Darwin" else "aplay", arq], check=True)
 
+def voz_grave(texto):
+    """Voz neural masculina em português, mais grave (não precisa de chave)."""
+    global fala
+    import edge_tts, pygame
+    arq = str(Path(tempfile.gettempdir()) / f"nexus_{time.time_ns()}.mp3")
+    edge_tts.Communicate(texto, "pt-BR-AntonioNeural", pitch="-18Hz", rate="-8%").save_sync(arq)
+    pygame.mixer.init()
+    pygame.mixer.music.load(arq)
+    fala = (time.time(), None)
+    pygame.mixer.music.play()
+    while pygame.mixer.music.get_busy():
+        time.sleep(.05)
+    pygame.mixer.music.unload()
+    os.remove(arq)
+
 def voz_sistema(texto):
     try:
         if SO == "Darwin":
@@ -210,6 +314,10 @@ def falar(texto):
                 return voz_fish(texto)
             except Exception as e:
                 ui.put(("log", f"Voz Fish falhou ({e}). Usando a voz do sistema."))
+        try:
+            return voz_grave(texto)
+        except Exception as e:
+            ui.put(("log", f"Voz grave falhou ({e})."))
         fala = (time.time(), None)
         voz_sistema(texto)
     finally:
@@ -303,7 +411,7 @@ def gestos():
                 raise RuntimeError("câmera indisponível")
             res = maos.process(cv2.cvtColor(cv2.flip(img, 1), cv2.COLOR_BGR2RGB))
             if not res.multi_hand_landmarks:
-                ui.put(("esfera", None))
+                ui.put(("dedos", []))
                 trilha, pose_ant, pinca_ant = [], None, None
                 continue
             p, agora = res.multi_hand_landmarks[0].landmark, time.time()
@@ -314,7 +422,10 @@ def gestos():
             if pose != pose_ant:
                 pose_ant, desde, trilha, pinca_ant = pose, agora, [], None
             x, y = int(p[9].x * W), int(p[9].y * H)
-            ui.put(("esfera", (x, y)))
+            pontas = [p[t] for t, up in zip((8, 12, 16, 20), dedos) if up]
+            if d(4, 17) > d(3, 17) * 1.15:
+                pontas.append(p[4])
+            ui.put(("dedos", [(int(q.x * W), int(q.y * H)) for q in pontas]))
             if pose == "aberta" and agora - desde > .6:
                 ativo = agora + 6                      # modo de controle
             if agora > ativo or agora < espera:
@@ -356,7 +467,7 @@ def gestos():
     except Exception as e:
         ui.put(("log", f"Gestos: {e}"))
         cam_on.clear()
-    ui.put(("esfera", None))
+    ui.put(("dedos", []))
 
 def interface():
     AZUL, ESC, ROSA = "#38b6ff", "#12336b", "#ffe4ef"
@@ -417,6 +528,10 @@ def interface():
 
     def botao(x, tag, ligado):
         y, t = 440, ("vivo", tag)
+        if foto := fotos["microfone" if tag == "mic" else "gesto"]:
+            oval(x, y, 38, cor=AZUL if ligado else "#8d93a8", borda="white", width=3, tags=t)
+            c.create_image(x, y, image=foto, tags=t)
+            return
         oval(x, y, 34, cor=AZUL if ligado else "#8d93a8", borda="white", width=3, tags=t)
         if tag == "mic":
             linha(x, y - 15, x, y - 1, larg=14, cor="white", tags=t)
@@ -456,11 +571,48 @@ def interface():
         oval(220, 335 + y, 62, 52, borda=ESC, width=4, **v)
         oval(220, 330 + y, 18, cor="#8ff3ff", borda="white", width=3, **v)
 
-    orbe = tk.Toplevel(j)                      # esfera que segue a mão
-    orbe.overrideredirect(True)
-    orbe.attributes("-topmost", True, "-alpha", 0.6)
-    tk.Canvas(orbe, width=28, height=28, bg=AZUL, highlightthickness=0).pack()
-    orbe.withdraw()
+    orbes = []
+    for _ in range(5):
+        o = tk.Toplevel(j)
+        o.overrideredirect(True)
+        o.attributes("-topmost", True, "-alpha", 0.7)
+        cv = tk.Canvas(o, width=28, height=28, bg="magenta", highlightthickness=0)
+        cv.create_oval(1, 1, 27, 27, fill=AZUL, outline="white", width=2)
+        cv.pack()
+        if SO == "Windows":
+            o.attributes("-transparentcolor", "magenta")   # bola redonda
+        o.withdraw()
+        orbes.append(o)
+
+    def tecla(flag, alvo):
+        def acao(_):
+            if j.focus_get() is not entrada:
+                alternar(flag, alvo)
+        return acao
+    j.bind("<KeyPress-z>", tecla(mic_on, ouvir))
+    j.bind("<KeyPress-x>", tecla(cam_on, gestos))
+    c.bind("<Button-1>", lambda _: c.focus_set())
+    c.focus_set()
+
+    def imagem(nome, lado, recortar=True):
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            arq = AQUI / (nome + ext)
+            if arq.exists():
+                from PIL import Image, ImageDraw, ImageOps, ImageTk
+                im = Image.open(arq).convert("RGBA")
+                if not recortar:
+                    return ImageTk.PhotoImage(ImageOps.fit(im, lado))
+                if im.getpixel((0, 0))[3]:     # tira o fundo liso a partir dos cantos
+                    for canto in ((0, 0), (im.width - 1, 0), (0, im.height - 1), (im.width - 1, im.height - 1)):
+                        ImageDraw.floodfill(im, canto, (0, 0, 0, 0), thresh=40)
+                im.thumbnail(lado)
+                return ImageTk.PhotoImage(im)
+
+    fotos = {n: imagem(n, t) for n, t in (("robo", (300, 320)), ("robo_falando", (300, 320)),
+                                          ("microfone", (70, 70)), ("gesto", (70, 70)))}
+    if fundo := imagem("fundo", (440, 490), False):
+        fotos["fundo"] = fundo                 # guarda a referência
+        c.create_image(0, 0, image=fundo, anchor="nw")
     estado = ["parado"]
 
     def quadro():
@@ -475,16 +627,23 @@ def interface():
                 estado[0] = v
             elif tipo == "sair":
                 return j.destroy()
-            elif v:
-                orbe.geometry(f"28x28+{v[0] + 20}+{v[1] + 20}")
-                orbe.deiconify()
-            else:
-                orbe.withdraw()
+            elif tipo == "dedos":
+                for i, o in enumerate(orbes):
+                    if i < len(v):
+                        o.geometry(f"28x28+{v[i][0] - 14}+{v[i][1] - 14}")
+                        o.deiconify()
+                    else:
+                        o.withdraw()
         t = time.time()
         c.delete("vivo")
         for x, y0, vel in petalas:
             oval((x + 18 * math.sin(t + y0)) % 440, (y0 + t * vel) % 490, 5, 3, cor="#ff8fbb", tags="vivo")
-        robo(t, estado[0])
+        if fotos["robo"]:
+            aberta = fala and fotos["robo_falando"] and int(t * 7) % 2
+            pulo = 8 * math.sin(t * (12 if fala else 2))
+            c.create_image(220, 220 + pulo, image=fotos["robo_falando" if aberta else "robo"], tags="vivo")
+        else:
+            robo(t, estado[0])
         botao(175, "mic", mic_on.is_set())
         botao(265, "mao", cam_on.is_set())
         j.after(50, quadro)
