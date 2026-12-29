@@ -121,8 +121,8 @@ REGRAS = [
     (r"(?:crie|criar) (?:uma )?pasta (?:chamada )?(.+)", "pasta"),
     (r"(?:exclua|excluir|apague|apagar) (?:o arquivo |a pasta )?(.+)", "excluir"),
     (r"(?:pesquise|pesquisar|procure) (?:sobre |por )?(.+)", "pesquisar"),
-    (r"(?:abra|abrir) (?:o |a |as )?(?:meu |minha )?(.+)", "abrir"),
-    (r"(?:feche|fechar) (?:o |a )?(.+)", "fechar"),
+    (r"(?:abra|abrir|abre) (?:o |a |as )?(?:meu |minha )?(.+)", "abrir"),
+    (r"(?:feche|fechar|fecha) (?:o |a )?(.+)", "fechar"),
     (r"(?:digite|escreva) (.+)", "digitar"),
     (r"(?:aumente|aumentar) o zoom", "zoom_mais"),
     (r"(?:diminua|diminuir) o zoom", "zoom_menos"),
@@ -185,11 +185,16 @@ def executar(passos, confirmado=False):
         except Exception as e:
             return falar(f"Falhou em {acao}: {e}")   # para no primeiro erro
 
+SAIR = r"sair|(?:feche|fechar|fecha|encerre|encerrar) (?:o |a )?(?:nexus(?: ai)?|programa|aplicativo)"
+
 def tratar(cmd):
     with trava:
         ui.put(("log", "Você: " + cmd))
         ui.put(("estado", "pensando"))
         c = limpar(cmd)
+        if re.fullmatch(SAIR, c):
+            ui.put(("sair", None))
+            return
         if pendentes:
             passos = pendentes[:]
             pendentes.clear()
@@ -365,6 +370,8 @@ def interface():
                 log.config(state="disabled")
             elif tipo == "estado":
                 estado[0] = v
+            elif tipo == "sair":
+                return j.destroy()
             elif v:
                 orbe.geometry(f"28x28+{v[0] + 20}+{v[1] + 20}")
                 orbe.deiconify()
