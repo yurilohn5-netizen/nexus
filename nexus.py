@@ -1,5 +1,5 @@
 """NEXUS AI - fase 1 (Windows, macOS, Linux)"""
-import array, json, math, os, platform, queue, random, re, shutil, subprocess, tempfile, threading, time, wave
+import array, difflib, json, math, os, platform, queue, random, re, shutil, subprocess, tempfile, threading, time, wave
 import tkinter as tk
 import unicodedata, urllib.parse, urllib.request, webbrowser
 from pathlib import Path
@@ -31,7 +31,7 @@ def app_real(nome):
         raise ValueError("Nome de aplicativo inválido")
     return real
 
-def abrir(nome):
+def abrir_sistema(nome):
     a = app_real(nome)
     if SO == "Windows":
         os.startfile(a)
@@ -177,11 +177,11 @@ def jogar(nome):
     elif re.search(r"beam ?ng", n):
         lancar("steam://rungameid/284160")
     else:
-        jogos = jogos_steam()
-        achado = next((j for j in jogos if n == j), None) or next((j for j in jogos if n in j), None)
-        if not achado:
-            raise FileNotFoundError(f"não achei {nome} na sua Steam")
-        lancar("steam://rungameid/" + jogos[achado])
+        destino = achar(nome)
+        if not destino:
+            lancar("steam://open/games")
+            raise FileNotFoundError(f"não achei {nome}. Diga: minha biblioteca de jogos é essa")
+        lancar(destino)
     return f"Abrindo {nome}."
 
 def fazer_jogo(tema):
@@ -198,7 +198,77 @@ def fazer_jogo(tema):
     webbrowser.open(arq.as_uri())
     return "Jogo pronto."
 
-ACOES = {"abrir": abrir, "fechar": fechar, "pasta": criar_pasta, "excluir": excluir,
+BIBLIOTECA = Path(__file__).resolve().parent / "biblioteca.txt"
+
+def atalhos():
+    """Jogos da Steam, atalhos do Windows e a pasta que você indicar."""
+    achados = {}
+    pastas = [CASA / "Desktop", CASA / "OneDrive" / "Desktop"]
+    for var in ("APPDATA", "PROGRAMDATA"):
+        if os.getenv(var):
+            pastas.append(Path(os.getenv(var)) / "Microsoft/Windows/Start Menu/Programs")
+    if BIBLIOTECA.exists():
+        pastas.append(Path(BIBLIOTECA.read_text("utf-8").strip()))
+    for pasta in pastas:
+        for ext in ("lnk", "url", "exe"):
+            for f in pasta.rglob("*." + ext):
+                if not re.search("unins|desinstal|setup|crash", f.stem, re.I):
+                    achados[limpar(f.stem)] = str(f)
+    achados.update({n: "steam://rungameid/" + i for n, i in jogos_steam().items()})
+    return achados
+
+def achar(nome):
+    todos, n = atalhos(), limpar(nome)
+    curto = {k.replace(" ", ""): v for k, v in todos.items()}
+    alvo = n.replace(" ", "")
+    if alvo in curto:
+        return curto[alvo]
+    parte = next((k for k in curto if len(alvo) > 3 and alvo in k), None)
+    perto = [parte] if parte else difflib.get_close_matches(alvo, curto, 1, .75)
+    return curto[perto[0]] if perto else None
+
+def navegador():
+    if SO == "Windows":
+        import pygetwindow as gw
+        for w in gw.getAllWindows():
+            if re.search("Google Chrome|Edge|Firefox|Opera|Brave", w.title):
+                if w.isMinimized:
+                    w.restore()
+                w.maximize()
+                w.activate()
+                return "O navegador já estava aberto. Coloquei em tela cheia."
+    webbrowser.open("https://www.google.com")
+    return "Abrindo o navegador."
+
+def abrir(nome):
+    n = limpar(nome)
+    if n == "navegador":
+        return navegador()
+    if n == "steam":
+        lancar("steam://open/main")
+        return "Abrindo a Steam."
+    if "roblox" in n or re.search(r"beam ?ng", n):
+        return jogar(nome)
+    if n not in APPS and (destino := achar(nome)):
+        lancar(destino)
+        return f"Abrindo {nome}."
+    return abrir_sistema(nome)
+
+def perguntar_claude(pedido):
+    webbrowser.open("https://claude.ai/new?q=" + urllib.parse.quote(pedido))
+    return "Levei seu pedido para o Claude."
+
+def biblioteca(_=""):
+    ui.put(("biblioteca", None))
+    return "Escolha a pasta dos seus jogos."
+
+def tela_cheia(_=""):
+    import pyautogui
+    pyautogui.press("f11")
+    return "Feito."
+
+ACOES = {"claude": perguntar_claude, "biblioteca": biblioteca, "tela_cheia": tela_cheia,
+         "abrir": abrir, "fechar": fechar, "pasta": criar_pasta, "excluir": excluir,
          "organizar": organizar, "pesquisar": pesquisar, "digitar": digitar, "midia": midia,
          "musica": musica, "jogar": jogar, "jogo": fazer_jogo,
          "zoom_mais": lambda _: (teclas("mod", "+"), "Zoom aumentado.")[1],
@@ -206,6 +276,9 @@ ACOES = {"abrir": abrir, "fechar": fechar, "pasta": criar_pasta, "excluir": excl
 SENSIVEIS = {"excluir", "fechar", "organizar", "digitar"}
 
 REGRAS = [
+    (r"(?:(?:abra|abre|abrir) o navegador e )?(?:pede|peca|pedir|pergunta|pergunte|perguntar) (?:pro|para o|ao) claude (?:para |pra |que )?(.+)", "claude"),
+    (r"(?:a )?minha bib[il]*oteca de jogos (?:e|eh) ess?a", "biblioteca"),
+    (r"(?:coloque |coloca |deixa |deixe )?(?:em )?tela cheia", "tela_cheia"),
     (r"(?:toque|toca|tocar|bota|coloque para tocar) (?:a )?(?:musica )?(.+)", "musica"),
     (r"(?:faca|fazer|faz|crie|criar) (?:um )?jogo (.+)", "jogo"),
     (r"(?:jogar|jogue|joga|execute|executar) (?:o |a )?(.+)", "jogar"),
@@ -474,10 +547,12 @@ def interface():
     j = tk.Tk()
     j.title("NEXUS AI")
     j.geometry("440x700")
-    j.resizable(False, False)
+    j.minsize(440, 700)
+    j.bind("<F11>", lambda _: j.attributes("-fullscreen", not j.attributes("-fullscreen")))
+    j.bind("<Escape>", lambda _: j.attributes("-fullscreen", False))
     j.configure(bg=ROSA)
     c = tk.Canvas(j, width=440, height=490, bg=ROSA, highlightthickness=0)
-    c.pack()
+    c.pack(fill="both", expand=True)
 
     def oval(x, y, rx, ry=None, cor=AZUL, **k):
         ry = rx if ry is None else ry
@@ -501,6 +576,7 @@ def interface():
     for cx, cy in ((20, 55), (95, 80), (170, 40), (235, 50), (150, 140), (425, 40), (375, 72), (330, 128), (305, 55)):
         for _ in range(6):
             flor(cx + sorte.randint(-28, 28), cy + sorte.randint(-22, 22), sorte.randint(5, 10))
+    c.addtag_all("cenario")
     petalas = [(sorte.randint(0, 440), sorte.randint(0, 490), sorte.uniform(20, 50)) for _ in range(18)]
 
     log = tk.Text(j, height=7, bg="#fff6fa", fg=ESC, bd=0, wrap="word", state="disabled")
@@ -528,7 +604,7 @@ def interface():
 
     def botao(x, tag, ligado):
         y, t = 440, ("vivo", tag)
-        if foto := fotos["microfone" if tag == "mic" else "gesto"]:
+        if foto := fotos.get("microfone" if tag == "mic" else "gesto"):
             oval(x, y, 38, cor=AZUL if ligado else "#8d93a8", borda="white", width=3, tags=t)
             c.create_image(x, y, image=foto, tags=t)
             return
@@ -584,15 +660,22 @@ def interface():
         o.withdraw()
         orbes.append(o)
 
-    def tecla(flag, alvo):
+    def tecla(flag, alvo, letra):
         def acao(_):
-            if j.focus_get() is not entrada:
-                alternar(flag, alvo)
+            if letra and j.focus_get() is entrada and entrada.get():
+                return
+            alternar(flag, alvo)
+            ui.put(("log", ("Microfone" if flag is mic_on else "Gestos") +
+                    (" ligando..." if flag.is_set() else " desligado.")))
+            return "break"
         return acao
-    j.bind("<KeyPress-z>", tecla(mic_on, ouvir))
-    j.bind("<KeyPress-x>", tecla(cam_on, gestos))
+    for flag, alvo, letra, f in ((mic_on, ouvir, "z", "<F2>"), (cam_on, gestos, "x", "<F3>")):
+        for onde in (j, entrada):
+            for k in (letra, letra.upper()):
+                onde.bind(f"<KeyPress-{k}>", tecla(flag, alvo, True))
+        j.bind(f, tecla(flag, alvo, False))
     c.bind("<Button-1>", lambda _: c.focus_set())
-    c.focus_set()
+    j.after(300, lambda: (j.focus_force(), c.focus_set()))
 
     def imagem(nome, lado, recortar=True):
         for ext in (".png", ".jpg", ".jpeg", ".webp"):
@@ -608,11 +691,22 @@ def interface():
                 im.thumbnail(lado)
                 return ImageTk.PhotoImage(im)
 
-    fotos = {n: imagem(n, t) for n, t in (("robo", (300, 320)), ("robo_falando", (300, 320)),
-                                          ("microfone", (70, 70)), ("gesto", (70, 70)))}
-    if fundo := imagem("fundo", (440, 490), False):
-        fotos["fundo"] = fundo                 # guarda a referência
-        c.create_image(0, 0, image=fundo, anchor="nw")
+    fotos, medida = {}, {"w": 440, "h": 490, "k": 1.0}
+
+    def ajustar(e):
+        if e.width < 100 or e.height < 100:
+            return
+        c.scale("cenario", 0, 0, e.width / medida["w"], e.height / medida["h"])
+        k = min(e.width / 440, e.height / 490)
+        medida.update(w=e.width, h=e.height, k=k)
+        for n, lado in (("robo", (300, 320)), ("robo_falando", (300, 320)),
+                        ("microfone", (70, 70)), ("gesto", (70, 70))):
+            fotos[n] = imagem(n, (int(lado[0] * k), int(lado[1] * k)))
+        fotos["fundo"] = imagem("fundo", (e.width, e.height), False)
+        c.delete("foto_fundo")
+        if fotos["fundo"]:
+            c.create_image(0, 0, image=fotos["fundo"], anchor="nw", tags="foto_fundo")
+    c.bind("<Configure>", ajustar)
     estado = ["parado"]
 
     def quadro():
@@ -627,6 +721,12 @@ def interface():
                 estado[0] = v
             elif tipo == "sair":
                 return j.destroy()
+            elif tipo == "biblioteca":
+                from tkinter import filedialog
+                pasta = filedialog.askdirectory(title="Pasta dos seus jogos")
+                if pasta:
+                    BIBLIOTECA.write_text(pasta, "utf-8")
+                    ui.put(("log", "Biblioteca salva: " + pasta))
             elif tipo == "dedos":
                 for i, o in enumerate(orbes):
                     if i < len(v):
@@ -636,16 +736,19 @@ def interface():
                         o.withdraw()
         t = time.time()
         c.delete("vivo")
-        for x, y0, vel in petalas:
-            oval((x + 18 * math.sin(t + y0)) % 440, (y0 + t * vel) % 490, 5, 3, cor="#ff8fbb", tags="vivo")
-        if fotos["robo"]:
-            aberta = fala and fotos["robo_falando"] and int(t * 7) % 2
+        if fotos.get("robo"):
+            aberta = fala and fotos.get("robo_falando") and int(t * 7) % 2
             pulo = 8 * math.sin(t * (12 if fala else 2))
             c.create_image(220, 220 + pulo, image=fotos["robo_falando" if aberta else "robo"], tags="vivo")
         else:
             robo(t, estado[0])
         botao(175, "mic", mic_on.is_set())
         botao(265, "mao", cam_on.is_set())
+        w, h, k = medida["w"], medida["h"], medida["k"]
+        c.scale("vivo", 0, 0, k, k)            # amplia e centraliza
+        c.move("vivo", (w - 440 * k) / 2, (h - 490 * k) / 2)
+        for x, y0, vel in petalas:
+            oval((x * w / 440 + 18 * math.sin(t + y0)) % w, (y0 + t * vel) % h, 5, 3, cor="#ff8fbb", tags="vivo")
         j.after(50, quadro)
     quadro()
     j.mainloop()
