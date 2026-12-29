@@ -1,0 +1,7 @@
+SpeechRecognition
+PyAudio
+pyautogui
+pyperclip
+send2trash
+opencv-python
+mediapipe==0.10.14
