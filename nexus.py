@@ -1,5 +1,5 @@
 """NEXUS AI - fase 1 (Windows, macOS, Linux)"""
-import json, math, os, platform, queue, re, shutil, subprocess, threading, time
+import array, json, math, os, platform, queue, random, re, shutil, subprocess, tempfile, threading, time, wave
 import tkinter as tk
 import unicodedata, urllib.parse, urllib.request, webbrowser
 from pathlib import Path
@@ -157,8 +157,38 @@ def pensar(cmd):
     d = json.loads(txt[txt.index("{"):txt.rindex("}") + 1])
     return d.get("fala", ""), [(p["acao"], p.get("alvo", "")) for p in d.get("passos", []) if p["acao"] in ACOES]
 
-def falar(texto):
-    ui.put(("log", "Nexus: " + texto))
+VOZ_ID = "81acc550c8044134b196968563794771"
+AQUI = Path(__file__).resolve().parent
+fala = None                                    # (início, volumes) enquanto fala
+
+def chave_voz():
+    arq = AQUI / "fish_key.txt"
+    return os.getenv("FISH_API_KEY") or (arq.read_text().strip() if arq.exists() else "")
+
+def voz_fish(texto):
+    global fala
+    corpo = json.dumps({"text": texto, "reference_id": VOZ_ID, "format": "wav"}).encode()
+    req = urllib.request.Request("https://api.fish.audio/v1/tts", corpo, {
+        "Authorization": f"Bearer {chave_voz()}", "Content-Type": "application/json",
+        "model": os.getenv("FISH_MODEL", "s2.1-pro-free")})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        dados = r.read()
+    arq = str(Path(tempfile.gettempdir()) / "nexus_voz.wav")
+    Path(arq).write_bytes(dados)
+    with wave.open(arq) as w:                  # volume a cada 50 ms move a boca
+        passo, vol = max(1, w.getframerate() // 20), []
+        while (q := w.readframes(passo)):
+            a = array.array("h", q[:len(q) // 2 * 2])
+            vol.append(sum(map(abs, a)) / max(1, len(a)))
+    pico = max(vol, default=1) or 1
+    fala = (time.time(), [v / pico for v in vol])
+    if SO == "Windows":
+        import winsound
+        winsound.PlaySound(arq, winsound.SND_FILENAME)
+    else:
+        subprocess.run(["afplay" if SO == "Darwin" else "aplay", arq], check=True)
+
+def voz_sistema(texto):
     try:
         if SO == "Darwin":
             subprocess.run(["say", "--", texto])
@@ -169,7 +199,21 @@ def falar(texto):
         else:
             subprocess.run(["spd-say", "-w", "-l", "pt-BR", "--", texto])
     except OSError:
-        pass                                  # sem voz no sistema: fica o texto
+        pass
+
+def falar(texto):
+    global fala
+    ui.put(("log", "Nexus: " + texto))
+    try:
+        if chave_voz():
+            try:
+                return voz_fish(texto)
+            except Exception as e:
+                ui.put(("log", f"Voz Fish falhou ({e}). Usando a voz do sistema."))
+        fala = (time.time(), None)
+        voz_sistema(texto)
+    finally:
+        fala = None
 
 pendentes = []
 trava = threading.Lock()
@@ -315,43 +359,102 @@ def gestos():
     ui.put(("esfera", None))
 
 def interface():
-    FUNDO, AZUL, TXT = "#06142e", "#38b6ff", "#dcefff"
+    AZUL, ESC, ROSA = "#38b6ff", "#12336b", "#ffe4ef"
     j = tk.Tk()
     j.title("NEXUS AI")
-    j.geometry("440x680")
-    j.configure(bg=FUNDO)
-    tela = tk.Canvas(j, width=440, height=300, bg=FUNDO, highlightthickness=0)
-    tela.pack()
-    status = tk.Label(j, bg=FUNDO, fg=AZUL, font=("Segoe UI", 12))
-    status.pack()
-    log = tk.Text(j, height=12, bg="#0b2048", fg=TXT, bd=0, wrap="word", state="disabled")
+    j.geometry("440x700")
+    j.resizable(False, False)
+    j.configure(bg=ROSA)
+    c = tk.Canvas(j, width=440, height=490, bg=ROSA, highlightthickness=0)
+    c.pack()
+
+    def oval(x, y, rx, ry=None, cor=AZUL, **k):
+        ry = rx if ry is None else ry
+        return c.create_oval(x - rx, y - ry, x + rx, y + ry, fill=cor, outline=k.pop("borda", ""), **k)
+
+    def linha(*p, larg=6, cor=ESC, **k):
+        return c.create_line(*p, width=larg, fill=cor, capstyle="round", **k)
+
+    # fundo: céu, galhos e flores de cerejeira
+    for i in range(49):
+        c.create_rectangle(0, i * 10, 440, i * 10 + 10, width=0, fill=f"#ff{190 + i:02x}{214 + i // 2:02x}")
+    for galho, larg in (((-10, 60, 90, 75, 170, 40, 240, 48), 13), ((70, 72, 110, 125, 150, 140), 7),
+                        ((450, 25, 370, 70, 330, 130), 11), ((370, 70, 300, 55), 6)):
+        linha(*galho, larg=larg, cor="#6b3f45", smooth=True)
+    sorte = random.Random(7)
+    def flor(x, y, r):
+        for n in range(5):
+            a = n * 1.2566
+            oval(x + r * math.cos(a), y + r * math.sin(a), r * .75, cor=sorte.choice(("#ff9fc4", "#ffb7d5", "#fff0f6")))
+        oval(x, y, r * .35, cor="#e8558b")
+    for cx, cy in ((20, 55), (95, 80), (170, 40), (235, 50), (150, 140), (425, 40), (375, 72), (330, 128), (305, 55)):
+        for _ in range(6):
+            flor(cx + sorte.randint(-28, 28), cy + sorte.randint(-22, 22), sorte.randint(5, 10))
+    petalas = [(sorte.randint(0, 440), sorte.randint(0, 490), sorte.uniform(20, 50)) for _ in range(18)]
+
+    log = tk.Text(j, height=7, bg="#fff6fa", fg=ESC, bd=0, wrap="word", state="disabled")
     log.pack(fill="both", expand=True, padx=16, pady=8)
-    entrada = tk.Entry(j, bg="#0b2048", fg=TXT, insertbackground=TXT, bd=6, relief="flat")
-    entrada.pack(fill="x", padx=16)
+    entrada = tk.Entry(j, bg="white", fg=ESC, bd=6, relief="flat")
+    entrada.pack(fill="x", padx=16, pady=(0, 12))
 
     def enviar(_):
-        c = entrada.get().strip()
+        t = entrada.get().strip()
         entrada.delete(0, "end")
-        if c:
-            threading.Thread(target=tratar, args=(c,), daemon=True).start()
+        if t:
+            threading.Thread(target=tratar, args=(t,), daemon=True).start()
     entrada.bind("<Return>", enviar)
 
-    def alternar(flag, alvo, botao, nome):
-        t = getattr(botao, "thread", None)
+    threads = {}
+    def alternar(flag, alvo):
         if flag.is_set():
             flag.clear()
-        elif not (t and t.is_alive()):
+        elif not (alvo in threads and threads[alvo].is_alive()):
             flag.set()
-            botao.thread = threading.Thread(target=alvo, daemon=True)
-            botao.thread.start()
-    barra = tk.Frame(j, bg=FUNDO)
-    barra.pack(pady=10)
-    botoes = []
-    for nome, flag, alvo in (("Microfone", mic_on, ouvir), ("Gestos", cam_on, gestos)):
-        b = tk.Button(barra, width=18)
-        b.config(command=lambda f=flag, a=alvo, b=b, n=nome: alternar(f, a, b, n))
-        b.pack(side="left", padx=6)
-        botoes.append((b, flag, nome))
+            threads[alvo] = threading.Thread(target=alvo, daemon=True)
+            threads[alvo].start()
+    for tag, flag, alvo in (("mic", mic_on, ouvir), ("mao", cam_on, gestos)):
+        c.tag_bind(tag, "<Button-1>", lambda _, f=flag, a=alvo: alternar(f, a))
+
+    def botao(x, tag, ligado):
+        y, t = 440, ("vivo", tag)
+        oval(x, y, 34, cor=AZUL if ligado else "#8d93a8", borda="white", width=3, tags=t)
+        if tag == "mic":
+            linha(x, y - 15, x, y - 1, larg=14, cor="white", tags=t)
+            c.create_arc(x - 14, y - 14, x + 14, y + 12, start=180, extent=180, style="arc", outline="white", width=3, tags=t)
+            linha(x, y + 12, x, y + 20, larg=3, cor="white", tags=t)
+        else:
+            for dx, topo in ((-9, -12), (-3, -18), (3, -19), (9, -14)):
+                linha(x + dx, y + 8, x + dx, y + topo, larg=5, cor="white", tags=t)
+            linha(x - 9, y + 7, x - 17, y - 3, larg=5, cor="white", tags=t)
+            oval(x, y + 9, 12, 11, cor="white", tags=t)
+        if not ligado:
+            linha(x - 22, y - 22, x + 22, y + 22, larg=4, cor="#d92d55", tags=t)
+
+    def robo(t, estado):
+        y = 4 * math.sin(t * 2)                    # flutua
+        v = dict(tags="vivo")
+        linha(220, 130 + y, 220, 105 + y, **v)
+        oval(220, 100 + y, 10, cor="#ffd84d" if estado != "parado" else AZUL, **v)
+        for x in (128, 312):
+            oval(x, 205 + y, 17, 30, cor=ESC, **v)
+        oval(220, 205 + y, 92, 80, borda=ESC, width=4, **v)
+        oval(220, 205 + y, 72, 58, cor=ESC, **v)
+        pisca = 2 if t % 4 < .12 else 14
+        for x in (192, 248):
+            oval(x, 188 + y, 11, pisca, cor="#8ff3ff", **v)
+        abre = 0
+        if (f := fala):
+            ini, vol = f
+            if vol is None:
+                abre = abs(math.sin(t * 14))
+            else:
+                i = int((t - ini) * 20)
+                abre = vol[i] if 0 <= i < len(vol) else 0
+        oval(220, 232 + y, 26, 3 + 19 * abre, cor="#ff7aa8" if abre > .1 else "#8ff3ff", **v)
+        for x in (142, 298):
+            linha(x, 300 + y, x + (-28 if x < 220 else 28), 335 + y, larg=18, cor=AZUL, **v)
+        oval(220, 335 + y, 62, 52, borda=ESC, width=4, **v)
+        oval(220, 330 + y, 18, cor="#8ff3ff", borda="white", width=3, **v)
 
     orbe = tk.Toplevel(j)                      # esfera que segue a mão
     orbe.overrideredirect(True)
@@ -377,17 +480,14 @@ def interface():
                 orbe.deiconify()
             else:
                 orbe.withdraw()
-        t, e = time.time(), estado[0]
-        ritmo, amp = {"ouvindo": (5, 12), "pensando": (9, 7)}.get(e, (1.5, 3))
-        tela.delete("all")
-        for i in range(4):
-            r = 45 + i * 24 + amp * math.sin(t * ritmo - i)
-            tela.create_oval(220 - r, 150 - r, 220 + r, 150 + r, outline=AZUL, width=4 - i)
-        tela.create_oval(188, 118, 252, 182, fill=AZUL if e != "parado" else "#155a9c", outline="")
-        status.config(text={"ouvindo": "Ouvindo", "pensando": "Processando"}.get(e, 'Diga "Nexus" ou digite'))
-        for b, flag, nome in botoes:
-            b.config(text=f"{nome}: {'ligado' if flag.is_set() else 'desligado'}")
-        j.after(40, quadro)
+        t = time.time()
+        c.delete("vivo")
+        for x, y0, vel in petalas:
+            oval((x + 18 * math.sin(t + y0)) % 440, (y0 + t * vel) % 490, 5, 3, cor="#ff8fbb", tags="vivo")
+        robo(t, estado[0])
+        botao(175, "mic", mic_on.is_set())
+        botao(265, "mao", cam_on.is_set())
+        j.after(50, quadro)
     quadro()
     j.mainloop()
 
